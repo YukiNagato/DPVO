@@ -6,6 +6,7 @@ import torch.nn.functional as F
 from . import altcorr, fastba, lietorch
 from . import projective_ops as pops
 from .lietorch import SE3
+from .masking import blocked_observations, masked_patch_centers
 from .net import VONet
 from .patchgraph import PatchGraph
 from .utils import *
@@ -38,6 +39,7 @@ class DPVO:
         ### state attributes ###
         self.tlist = []
         self.counter = 0
+        self.frame_times = []  # Latest observable inputs for the motion model
 
         # keep track of global-BA calls
         self.ran_global_ba = np.zeros(100000, dtype=bool)
@@ -74,6 +76,7 @@ class DPVO:
 
         # feature pyramid
         self.pyramid = (self.fmap1_, self.fmap2_)
+        self.mask_buffer = None
 
         self.viewer = None
         if viz:
@@ -172,6 +175,9 @@ class DPVO:
 
     def terminate(self):
 
+        if self.n == 0:
+            raise ValueError("No frame with a usable static patch was tracked")
+
         if self.cfg.CLASSIC_LOOP_CLOSURE:
             self.long_term_lc.terminate(self.n)
 
@@ -252,7 +258,18 @@ class DPVO:
             net, (delta, weight, _) = \
                 self.network.update(net, ctx, corr, None, ii, jj, kk)
 
-        return torch.quantile(delta.norm(dim=-1).float(), 0.5)
+        motion = delta.norm(dim=-1).float()
+        if self.mask_buffer is not None:
+            center = coords[..., self.P//2, self.P//2]
+            blocked = self.occluded(jj, center, center + delta.float())
+            motion = motion[:, ~blocked]
+            if motion.numel() == 0:
+                return 0.0
+        return torch.quantile(motion, 0.5)
+
+    def occluded(self, jj, projected, target):
+        return (blocked_observations(self.mask_buffer, jj, projected) |
+                blocked_observations(self.mask_buffer, jj, target))
 
     def motionmag(self, i, j):
         k = (self.pg.ii == i) & (self.pg.jj == j)
@@ -295,6 +312,8 @@ class DPVO:
                 self.gmap_[i % self.pmem] = self.gmap_[(i+1) % self.pmem]
                 self.fmap1_[0,i%self.mem] = self.fmap1_[0,(i+1)%self.mem]
                 self.fmap2_[0,i%self.mem] = self.fmap2_[0,(i+1)%self.mem]
+                if self.mask_buffer is not None:
+                    self.mask_buffer[i % self.mem] = self.mask_buffer[(i+1) % self.mem]
 
             self.n -= 1
             self.m-= self.M
@@ -337,7 +356,10 @@ class DPVO:
 
             lmbda = torch.as_tensor([1e-4], device="cuda")
             weight = weight.float()
-            target = coords[...,self.P//2,self.P//2] + delta.float()
+            center = coords[...,self.P//2,self.P//2]
+            target = center + delta.float()
+            if self.mask_buffer is not None:
+                weight = weight.masked_fill(self.occluded(self.pg.jj, center, target)[None, :, None], 0)
 
         self.pg.target = target
         self.pg.weight = weight
@@ -374,8 +396,20 @@ class DPVO:
         return flatmeshgrid(torch.arange(t0, t1, device="cuda"),
             torch.arange(max(self.n-r, 0), self.n, device="cuda"), indexing='ij')
 
-    def __call__(self, tstamp, image, intrinsics):
-        """ track new frame """
+    def __call__(self, tstamp, image, intrinsics, mask=None):
+        """Track a frame. Nonzero pixels of an optional H x W mask mark dynamic objects."""
+
+        sampling = {}
+        blocked = None
+        if mask is not None:
+            blocked, centers = masked_patch_centers(mask, image, self.RES, self.P)
+            if len(centers) == 0:
+                if self.n:
+                    self.pg.delta[self.counter] = (self.pg.tstamps_[self.n-1], Id[0])
+                self.tlist.append(tstamp)
+                self.counter += 1
+                return
+            sampling['static_centers'] = centers
 
         if self.cfg.CLASSIC_LOOP_CLOSURE:
             self.long_term_lc(image, self.n)
@@ -393,10 +427,15 @@ class DPVO:
                 self.network.patchify(image,
                     patches_per_image=self.cfg.PATCHES_PER_FRAME, 
                     centroid_sel_strat=self.cfg.CENTROID_SEL_STRAT, 
-                    return_color=True)
+                    return_color=True, **sampling)
 
         ### update state attributes ###
+        if self.n == 0:
+            # Leading masked frames share the first observable pose.
+            for t in range(self.counter):
+                self.pg.delta[t] = (self.counter, Id[0])
         self.tlist.append(tstamp)
+        self.frame_times = (self.frame_times + [tstamp])[-3:]
         self.pg.tstamps_[self.n] = self.counter
         self.pg.intrinsics_[self.n] = intrinsics / self.RES
 
@@ -413,7 +452,7 @@ class DPVO:
                 P2 = SE3(self.pg.poses_[self.n-2])
 
                 # To deal with varying camera hz
-                *_, a,b,c = [1]*3 + self.tlist
+                a, b, c = self.frame_times
                 fac = (c-b) / (b-a)
 
                 xi = self.cfg.MOTION_DAMPING * fac * (P1 * P2.inv()).log()
@@ -436,11 +475,17 @@ class DPVO:
         self.gmap_[self.n % self.pmem] = gmap.squeeze()
         self.fmap1_[:, self.n % self.mem] = F.avg_pool2d(fmap[0], 1, 1)
         self.fmap2_[:, self.n % self.mem] = F.avg_pool2d(fmap[0], 4, 4)
+        if blocked is not None:
+            if self.mask_buffer is None:
+                self.mask_buffer = blocked.new_zeros((self.mem, *blocked.shape))
+            self.mask_buffer[self.n % self.mem] = blocked
+        elif self.mask_buffer is not None:
+            self.mask_buffer[self.n % self.mem].zero_()
 
         self.counter += 1        
         if self.n > 0 and not self.is_initialized:
             if self.motion_probe() < 2.0:
-                self.pg.delta[self.counter - 1] = (self.counter - 2, Id[0])
+                self.pg.delta[self.counter - 1] = (self.pg.tstamps_[self.n-1], Id[0])
                 return
 
         self.n += 1

@@ -107,7 +107,7 @@ class Patchifier(nn.Module):
         g = F.avg_pool2d(g, 4, 4)
         return g
 
-    def forward(self, images, patches_per_image=80, disps=None, centroid_sel_strat='RANDOM', return_color=False):
+    def forward(self, images, patches_per_image=80, disps=None, centroid_sel_strat='RANDOM', return_color=False, static_centers=None):
         """ extract patches from input images """
         fmap = self.fnet(images) / 4.0
         imap = self.inet(images) / 4.0
@@ -115,25 +115,26 @@ class Patchifier(nn.Module):
         b, n, c, h, w = fmap.shape
         P = self.patch_size
 
-        # bias patch selection towards regions with high gradient
+        if centroid_sel_strat not in ('GRADIENT_BIAS', 'RANDOM'):
+            raise NotImplementedError(f"Patch centroid selection not implemented: {centroid_sel_strat}")
+        count = (3 if centroid_sel_strat == 'GRADIENT_BIAS' else 1) * patches_per_image
+        if static_centers is None:
+            x = torch.randint(1, w-1, size=[n, count], device=fmap.device)
+            y = torch.randint(1, h-1, size=[n, count], device=fmap.device)
+        else:
+            # Online tracking supplies legal (y, x) cells for the incoming frame.
+            if n != 1 or len(static_centers) == 0:
+                raise ValueError("Masked sampling requires one frame with at least one static patch center")
+            indices = torch.randint(len(static_centers), (1, count), device=fmap.device)
+            y, x = static_centers[indices].unbind(dim=-1)
+
         if centroid_sel_strat == 'GRADIENT_BIAS':
             g = self.__image_gradient(images)
-            x = torch.randint(1, w-1, size=[n, 3*patches_per_image], device="cuda")
-            y = torch.randint(1, h-1, size=[n, 3*patches_per_image], device="cuda")
-
             coords = torch.stack([x, y], dim=-1).float()
-            g = altcorr.patchify(g[0,:,None], coords, 0).view(n, 3 * patches_per_image)
-            
-            ix = torch.argsort(g, dim=1)
-            x = torch.gather(x, 1, ix[:, -patches_per_image:])
-            y = torch.gather(y, 1, ix[:, -patches_per_image:])
-
-        elif centroid_sel_strat == 'RANDOM':
-            x = torch.randint(1, w-1, size=[n, patches_per_image], device="cuda")
-            y = torch.randint(1, h-1, size=[n, patches_per_image], device="cuda")
-
-        else:
-            raise NotImplementedError(f"Patch centroid selection not implemented: {centroid_sel_strat}")
+            g = altcorr.patchify(g[0,:,None], coords, 0).view(n, count)
+            ix = torch.argsort(g, dim=1)[:, -patches_per_image:]
+            x = torch.gather(x, 1, ix)
+            y = torch.gather(y, 1, ix)
 
         coords = torch.stack([x, y], dim=-1).float()
         imap = altcorr.patchify(imap[0], coords, 0).view(b, -1, DIM, 1, 1)
